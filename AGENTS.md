@@ -1,6 +1,6 @@
 # cliche
 
-Go-фреймворк: скрипты команд на JavaScript становятся командами CLI приложения. Задачи — в YouTrack, проект DEV.
+Задачи — в YouTrack, проект DEV.
 
 ## Правила
 
@@ -10,8 +10,7 @@ Go-фреймворк: скрипты команд на JavaScript станов�
 - cliche — механизмы. Предметные понятия (тип документа, словарь кодов ошибок, коды возврата, формат вывода, вход,
   версии API) принадлежат приложению и во фреймворк не попадают
   ([ADR-0001](docs/adr/0001-the-framework-is-mechanisms.md)).
-- Перед правкой моста значений и ошибок (`bridge.go`, `errors.go`, `engine.go`, `cobra.go`, `tree.go`) —
-  [`docs/go-js-bridge.md`](docs/go-js-bridge.md): подвохи goja и cobra, которых нет в ADR.
+- Правка моста Go↔JS — [docs/go-js-bridge.md](docs/go-js-bridge.md).
 - Go простой и скучный: интерфейс объявляет потребитель, нового понятия под гипотетический случай нет.
 - Проверка — `make go`: gofmt, `go vet`, `go test -race`. CI — `.github/workflows/ci.yml`.
 - Релиз — тег `vX.Y.Z` на коммите `main`, ставится после слияния; его изменения — раздел в `CHANGELOG.md`.
