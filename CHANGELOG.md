@@ -2,6 +2,16 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## v0.4.0 — 2026-12-18
+
+- `Call`: run a library module (or a command script) from a `Source` directly without a declaration or cobra, calling a
+  named export or `module.exports` itself with bridged Go arguments. Runs in a fresh runtime with CommonJS, strict mode,
+  `require`, `Env.Modules`, `Env.Node`, promises and the loop, context cancellation, and the same error types as `Run`.
+- JavaScript API modules: register `Module` values in `Env.Modules` via `JS(source)` or `JSFS(fsys, entry)`. Scripts
+  load them with `require(<name>)` and pass JS functions and objects directly without crossing the bridge; `JSFS`
+  modules `require` their own files by relative path inside their `fs.FS`. Errors thrown inside a JavaScript API module
+  report the first stack frame in the script's source.
+
 ## v0.3.0 — 2026-11-21
 
 - Promises in scripts: `async`/`await` and `Promise.all`. A command may return a promise; `Run` runs the loop until it

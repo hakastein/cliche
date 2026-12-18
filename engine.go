@@ -30,11 +30,39 @@ const (
 
 // Env is what a run gives a script.
 type Env struct {
-	// Modules are the values require gives by name.
+	// Modules are the values require gives by name: values of the bridge or a Module written in JavaScript.
 	Modules map[string]any
 	Node    Node
 	// Error turns an error of cliche a script may catch (*FetchError) into an error of the app before it is thrown.
 	Error func(error) error
+}
+
+// Module is an API module written in JavaScript, registered in Env.Modules by name.
+type Module struct {
+	text   string
+	fsys   fs.FS
+	entry  string
+	fromFS bool
+}
+
+// JS is an API module written in JavaScript as a single source string.
+func JS(source string) Module {
+	return Module{text: source}
+}
+
+// JSFS is an API module written in JavaScript in fsys, entered through entry; it requires its own files by relative
+// path inside fsys.
+func JSFS(fsys fs.FS, entry string) Module {
+	return Module{fsys: fsys, entry: path.Clean(entry), fromFS: true}
+}
+
+type moduleSpace struct {
+	fsys    fs.FS
+	text    string
+	fromFS  bool
+	script  bool
+	display func(name string) string
+	modules map[string]*goja.Object
 }
 
 type engine struct {
@@ -42,10 +70,12 @@ type engine struct {
 	vm     *goja.Runtime
 	env    Env
 	source Source
-	// file names the command script: a fault with no frame of a script is its fault.
-	file    string
-	modules map[string]*goja.Object
-	named   map[string]goja.Value
+	// file names the entry module of the script source: a fault with no frame of a script is its fault.
+	file        string
+	script      *moduleSpace
+	scriptFiles map[string]bool
+	appSpaces   map[string]*moduleSpace
+	named       map[string]goja.Value
 	// origins are the values of the app as the script holds them: they come back as the same values.
 	origins map[*goja.Object]any
 	// thrown are the objects thrown for errors of Go: an uncaught one is that error.
@@ -80,17 +110,60 @@ const maxCallStack = 10000
 // until it settles. An error of the app the script left uncaught is that error; a fault of cliche is one of its error
 // types.
 func Run(ctx context.Context, c *Command, in Input, env Env) (any, error) {
+	return runEngine(ctx, c.source, c.File(), env, func(e *engine) any {
+		return e.invoke(c.name, "command", "exports.command", e.arguments(in))
+	})
+}
+
+// Call runs a module of source and calls export on its module.exports, or module.exports itself when export is empty,
+// with args bridged from Go. For a promise, Call runs the loop until it settles. Errors follow the same types as Run.
+func Call(ctx context.Context, source Source, name, export string, env Env, args ...any) (any, error) {
+	name = path.Clean(name)
+	label := "module.exports"
+	if export != "" {
+		label = "export " + quote(export)
+	}
+	return runEngine(ctx, source, source.display(name), env, func(e *engine) any {
+		values := make([]goja.Value, 0, len(args))
+		for _, arg := range args {
+			values = append(values, e.toJS(arg))
+		}
+		return e.invoke(name, export, label, values)
+	})
+}
+
+func runEngine(ctx context.Context, source Source, file string, env Env, body func(e *engine) any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &InterruptedError{Cause: context.Cause(ctx)}
+	}
+	if source.err != nil {
+		return nil, unreadableRoot(source, source.err)
+	}
+	if source.fsys == nil {
+		return nil, &ScriptError{Message: "the source of scripts has no files", File: source.name}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxCallStack)
-	e := &engine{ctx: ctx, vm: vm, env: env, source: c.source, file: c.File(), modules: map[string]*goja.Object{},
-		named: map[string]goja.Value{}, origins: map[*goja.Object]any{}, thrown: map[*goja.Object]error{},
-		objectPrototype: prototypeOf(vm, "Object"), errorPrototype: prototypeOf(vm, "Error"),
-		errorConstructor: vm.Get("Error"), dateConstructor: vm.Get("Date"), wake: make(chan struct{}, 1)}
-	// Work of Async the command did not wait for is cancelled when it returns, and the run ends with that work.
+	e := &engine{
+		ctx:              ctx,
+		vm:               vm,
+		env:              env,
+		source:           source,
+		file:             file,
+		script:           &moduleSpace{fsys: source.fsys, fromFS: true, script: true, display: source.display, modules: map[string]*goja.Object{}},
+		scriptFiles:      map[string]bool{},
+		appSpaces:        map[string]*moduleSpace{},
+		named:            map[string]goja.Value{},
+		origins:          map[*goja.Object]any{},
+		thrown:           map[*goja.Object]error{},
+		objectPrototype:  prototypeOf(vm, "Object"),
+		errorPrototype:   prototypeOf(vm, "Error"),
+		errorConstructor: vm.Get("Error"),
+		dateConstructor:  vm.Get("Date"),
+		wake:             make(chan struct{}, 1),
+	}
+	// Work of Async the script did not wait for is cancelled when it returns, and the run ends with that work.
 	defer e.work.Wait()
 	defer cancel()
 	defer func() {
@@ -111,7 +184,7 @@ func Run(ctx context.Context, c *Command, in Input, env Env) (any, error) {
 		}
 	}()
 	var answer any
-	err := e.catch(func() { answer = e.answer(c, in) })
+	err := e.catch(func() { answer = body(e) })
 	if err != nil {
 		return nil, err
 	}
@@ -157,26 +230,28 @@ func (e *engine) define(object *goja.Object, key string, value goja.Value) {
 	}
 }
 
-func (e *engine) answer(c *Command, in Input) any {
-	exports, _ := e.load(c.name).(*goja.Object)
+func (e *engine) invoke(name, export, label string, args []goja.Value) any {
+	exported := e.load(e.script, name)
 	var run goja.Callable
-	if exports != nil {
-		run, _ = goja.AssertFunction(exports.Get("command"))
+	if export == "" {
+		run, _ = goja.AssertFunction(exported)
+	} else if object, isObject := exported.(*goja.Object); isObject {
+		run, _ = goja.AssertFunction(object.Get(export))
 	}
 	if run == nil {
-		panic(e.raise(&ScriptError{Message: "exports.command is no function, and a command script is run by " +
-			"calling it", File: c.File()}))
+		panic(e.raise(&ScriptError{Message: label + " is no function, and the module is run by calling it",
+			File: e.file}))
 	}
-	returned, err := run(goja.Undefined(), e.arguments(in)...)
+	returned, err := run(goja.Undefined(), args...)
 	if err != nil {
 		panic(err)
 	}
 	if object, isObject := returned.(*goja.Object); isObject && object.ExportType() == promiseType {
-		returned = e.await(object.Export().(*goja.Promise))
+		returned = e.await(object.Export().(*goja.Promise), label)
 	}
 	answer, err := e.fromJS(returned, 0)
 	if err != nil {
-		panic(e.raise(&ScriptError{Message: "the value exports.command returned " + err.Error(), File: c.File()}))
+		panic(e.raise(&ScriptError{Message: "the value " + label + " returned " + err.Error(), File: e.file}))
 	}
 	return answer
 }
@@ -184,9 +259,9 @@ func (e *engine) answer(c *Command, in Input) any {
 var promiseType = reflect.TypeOf((*goja.Promise)(nil))
 
 // await runs the loop until promise settles: what goroutines settled, in order, each followed by the promise jobs of
-// goja. A promise that no call of Async and no *Promise is left to settle never settles, which is a fault of the command
-// script; a rejected one is thrown as the command threw it.
-func (e *engine) await(promise *goja.Promise) goja.Value {
+// goja. A promise that no call of Async and no *Promise is left to settle never settles, which is a fault of the
+// script; a rejected one is thrown as the script threw it.
+func (e *engine) await(promise *goja.Promise, label string) goja.Value {
 	for promise.State() == goja.PromiseStatePending {
 		e.mu.Lock()
 		jobs := e.queue
@@ -199,7 +274,7 @@ func (e *engine) await(promise *goja.Promise) goja.Value {
 			continue
 		}
 		if e.pending == 0 {
-			panic(e.raise(&ScriptError{Message: "the promise exports.command returned never settles: no call of an " +
+			panic(e.raise(&ScriptError{Message: "the promise " + label + " returned never settles: no call of an " +
 				"async function and no promise of the app is left to settle it", File: e.file}))
 		}
 		select {
@@ -292,10 +367,11 @@ func (e *engine) describe(value goja.Value) string {
 	return text
 }
 
-// placeIn is the first frame with a source: native frames of the app come before the line of the script.
+// placeIn is the first frame in the script source: native frames and frames of an app's JavaScript module come before
+// the line of the script that called them.
 func (e *engine) placeIn(stack []goja.StackFrame) *ScriptError {
 	for _, frame := range stack {
-		if at := frame.Position(); at.Line > 0 {
+		if at := frame.Position(); at.Line > 0 && e.scriptFiles[at.Filename] {
 			return positioned("", unwrapped(at))
 		}
 	}
@@ -328,17 +404,26 @@ func (e *engine) callerError(message string) *ScriptError {
 	return at
 }
 
-func (e *engine) load(name string) goja.Value {
-	if module, loaded := e.modules[name]; loaded {
+func (e *engine) load(space *moduleSpace, name string) goja.Value {
+	if module, loaded := space.modules[name]; loaded {
 		return module.Get("exports")
 	}
-	display := e.source.display(name)
-	source, err := fs.ReadFile(e.source.fsys, name)
-	if err != nil {
-		panic(e.raise(&ScriptError{Message: fmt.Sprintf("module %s cannot be read: %v", quote(display),
-			unwrapPath(err)), File: display}))
+	display := space.display(name)
+	var text string
+	if space.fromFS {
+		if space.fsys == nil {
+			panic(e.raise(&ScriptError{Message: fmt.Sprintf("module %s cannot be read: no filesystem", quote(display)),
+				File: display}))
+		}
+		source, err := fs.ReadFile(space.fsys, name)
+		if err != nil {
+			panic(e.raise(&ScriptError{Message: fmt.Sprintf("module %s cannot be read: %v", quote(display),
+				unwrapPath(err)), File: display}))
+		}
+		text = string(source)
+	} else {
+		text = space.text
 	}
-	text := string(source)
 	// The parser takes #! only at the start of the source, which the wrapper moves.
 	if strings.HasPrefix(text, "#!") {
 		text = "//" + text[2:]
@@ -359,28 +444,54 @@ func (e *engine) load(name string) goja.Value {
 	if err != nil {
 		panic(e.raise(&ScriptError{Message: err.Error(), File: display}))
 	}
+	if space.script {
+		e.scriptFiles[display] = true
+	}
 	wrapper, err := e.vm.RunProgram(compiled)
 	if err != nil {
 		panic(err)
 	}
 	module, exports := e.vm.NewObject(), e.vm.NewObject()
 	e.set(module, "exports", exports)
-	e.modules[name] = module
+	space.modules[name] = module
 	call, _ := goja.AssertFunction(wrapper)
-	if _, err := call(goja.Undefined(), exports, e.vm.ToValue(e.require(name)), module); err != nil {
-		delete(e.modules, name)
+	if _, err := call(goja.Undefined(), exports, e.vm.ToValue(e.require(space, name)), module); err != nil {
+		delete(space.modules, name)
 		panic(err)
 	}
 	return module.Get("exports")
 }
 
-func (e *engine) require(from string) func(goja.FunctionCall) goja.Value {
+func (e *engine) appSpace(name string, mod Module) *moduleSpace {
+	if space, created := e.appSpaces[name]; created {
+		return space
+	}
+	space := &moduleSpace{
+		fsys:   mod.fsys,
+		text:   mod.text,
+		fromFS: mod.fromFS,
+		display: func(file string) string {
+			if !mod.fromFS {
+				return "<" + name + ">"
+			}
+			return "<" + name + ":" + file + ">"
+		},
+		modules: map[string]*goja.Object{},
+	}
+	e.appSpaces[name] = space
+	return space
+}
+
+func (e *engine) require(space *moduleSpace, from string) func(goja.FunctionCall) goja.Value {
 	return func(call goja.FunctionCall) goja.Value {
 		if !goja.IsString(call.Argument(0)) {
 			panic(e.vm.NewTypeError("require takes a string"))
 		}
 		wanted := call.Argument(0).String()
 		if value, held := e.env.Modules[wanted]; held {
+			if mod, isJS := value.(Module); isJS {
+				return e.load(e.appSpace(wanted, mod), mod.entry)
+			}
 			if module, built := e.named[wanted]; built {
 				return module
 			}
@@ -397,30 +508,33 @@ func (e *engine) require(from string) func(goja.FunctionCall) goja.Value {
 		case (wanted == "buffer" || wanted == "node:buffer") && e.env.Node&NodeBuffer != 0:
 			return e.bufferModule
 		case strings.HasPrefix(wanted, "./"), strings.HasPrefix(wanted, "../"):
-			return e.load(e.library(from, wanted))
+			return e.load(space, e.resolve(space, from, wanted))
 		}
 		panic(e.raise(e.callerError(fmt.Sprintf("require %s names neither a module of the app, a module of Node "+
 			"the app gives, nor a module by a path starting with ./ or ../", quote(wanted)))))
 	}
 }
 
-func (e *engine) library(from, wanted string) string {
+func (e *engine) resolve(space *moduleSpace, from, wanted string) string {
+	if !space.fromFS || space.fsys == nil {
+		panic(e.raise(e.callerError(fmt.Sprintf("require %s: the module has no files to require from", quote(wanted)))))
+	}
 	name := path.Join(path.Dir(from), wanted)
 	if !strings.HasSuffix(name, ".js") {
 		name += ".js"
 	}
 	if name == ".." || strings.HasPrefix(name, "../") {
-		panic(e.raise(e.callerError(fmt.Sprintf("require %s leaves the source of the script, and a script takes "+
-			"modules only from its own source", quote(wanted)))))
+		panic(e.raise(e.callerError(fmt.Sprintf("require %s leaves the source of the module, and a module takes "+
+			"files only from its own source", quote(wanted)))))
 	}
-	source, err := fs.ReadFile(e.source.fsys, name)
+	source, err := fs.ReadFile(space.fsys, name)
 	if err != nil {
 		panic(e.raise(e.callerError(fmt.Sprintf("require %s: %v", quote(wanted), unwrapPath(err)))))
 	}
-	if !strings.Contains(string(source), "definition") {
+	if !space.script || !strings.Contains(string(source), "definition") {
 		return name
 	}
-	program, err := parser.ParseFile(nil, e.source.display(name), string(source), 0)
+	program, err := parser.ParseFile(nil, space.display(name), string(source), 0)
 	if err == nil && commandLiteral(program) != nil {
 		panic(e.raise(e.callerError(fmt.Sprintf("require %s names a command script, and a command calls no other "+
 			"command", quote(wanted)))))

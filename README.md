@@ -95,6 +95,15 @@ The app gives scripts values through `Env.Modules`: `nil`, `bool`, `string`, `in
 `[]byte`, `[]any`, `*Object`, its own `Map` and `List`, `Func`, `Async`, `*Promise` and `Getter`. Values from Go are
 read-only in JavaScript. A script returns the same kinds of values back to Go.
 
+An app can also register a JavaScript API module in `Env.Modules` with `JS(source)` or `JSFS(fsys, entry)`. Scripts
+`require` it by name and pass JS functions and objects directly without crossing the bridge; a `JSFS` module requires
+its own files by relative path inside its `fs.FS`. An error thrown inside a JavaScript API module reports the first
+stack frame in the script's source.
+
+`Call(ctx, source, name, export, env, args...)` runs a module from `source` directly without a declaration or cobra,
+calling `export` on `module.exports` (or `module.exports` itself when `export` is empty) with bridged arguments and
+the same runtime, loop, cancellation and error types as `Run`.
+
 `Env.Node` opts into a synchronous subset of Node.js: `fs` (`readFileSync`, `writeFileSync`, `mkdirSync`,
 `existsSync`, `readdirSync`, `statSync`), `Buffer`, and `fetch` for `GET` requests.
 

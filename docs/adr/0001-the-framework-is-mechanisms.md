@@ -21,11 +21,17 @@ status: accepted
 ## Исполнение
 
 - goja, CommonJS (`require`, `exports`, `module`), строгий режим; `async` и `await` — по ADR-0002. Среда создаётся
-  на каждый `Run`; отмена контекста прерывает скрипт; стек вызовов ограничен.
+  на каждый `Run` и `Call`; отмена контекста прерывает скрипт; стек вызовов ограничен.
 - Песочницы нет: скрипту доверяют как репозиторию, в котором он лежит.
 - `require` принимает путь с `./` или `../` внутри своего источника, имя модуля из `Env.Modules` и модули
-  подмножества Node, которые включило приложение. Модуль с объявлением команды не подключается: команда не зовёт
-  команду.
+  подмножества Node, которые включило приложение. Модуль с объявлением команды не подключается через `require`:
+  команда не зовёт команду.
+- **Модуль API на JavaScript** (`Module`): приложение регистрирует в `Env.Modules` модуль на JavaScript — текстом
+  (`JS(source)`) или из `fs.FS` с точкой входа (`JSFS(fsys, entry)`). Скрипт подключает его через `require(<имя>)` наравне
+  с Go-модулями API и передаёт его функциям свои JS-функции и объекты напрямую, без моста. Модуль из `fs.FS` подключает
+  свои файлы по относительному пути внутри этого `fs.FS`; оба вида видят `Env.Modules` и `Env.Node`. Ошибку, брошенную
+  внутри модуля API на JavaScript, cliche отдаёт с местом первой строки стека в источнике скрипта; `Place(ctx)` в `Func`
+  и `Async`, вызванных из такого модуля, также указывает строку скрипта.
 
 ## Источники и каталог
 
@@ -162,9 +168,14 @@ type Getter func(ctx context.Context) (any, error) // свойство, кото
 func (c *Catalog) AddTo(root *cobra.Command, run func(cmd *cobra.Command, c *Command, in Input) error)
 func (c *Command) Cobra(run func(cmd *cobra.Command, in Input) error) *cobra.Command
 func Run(ctx context.Context, c *Command, in Input, env Env) (any, error)
+func Call(ctx context.Context, source Source, name, export string, env Env, args ...any) (any, error)
+
+type Module struct{ /* … */ }
+func JS(source string) Module
+func JSFS(fsys fs.FS, entry string) Module
 
 type Env struct {
-	Modules map[string]any   // require(имя)
+	Modules map[string]any   // require(имя): значения моста или Module на JavaScript
 	Node    Node             // NodeFS | NodeFetch | NodeBuffer; без них скрипт их не видит
 	Error   func(error) error
 }
@@ -172,6 +183,10 @@ type Env struct {
 
 - `Cobra` строит `Use`, `Short`, `Long` с разделом `Arguments:`, флаги pflag, проверку числа аргументов и подсказки
   cobra (`path` — имена файлов, `choices` — набор). `run` получает разобранный вызов; печатает ответ приложение.
+- `Call` выполняет модуль `name` из `source` и вызывает функцию `export` из его `module.exports` (при пустом `export` —
+  сам `module.exports`) с аргументами `args`, переведёнными мостом из Go. Возвращённое значение переводится мостом в Go;
+  промис ждётся циклом по ADR-0002; ошибки тех же типов, что у `Run`. Объявление не требуется, cobra не участвует; модуль
+  с `exports.definition` запускается так же, как библиотечный.
 - Подмножество Node — как в ADR-0012 ytrack: `fs` (`*Sync`), `Buffer`, `fetch` только `GET`, синхронно; опция,
   которой нет, — `TypeError`.
 
