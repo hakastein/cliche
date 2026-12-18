@@ -20,12 +20,22 @@ status: accepted
 
 ## Исполнение
 
-- goja, CommonJS (`require`, `exports`, `module`), строгий режим; `async` и `await` — по ADR-0002. Среда создаётся
-  на каждый `Run`; отмена контекста прерывает скрипт; стек вызовов ограничен.
-- Песочницы нет: скрипту доверяют как репозиторию, в котором он лежит.
-- `require` принимает путь с `./` или `../` внутри своего источника, имя модуля из `Env.Modules` и модули
-  подмножества Node, которые включило приложение. Модуль с объявлением команды не подключается: команда не зовёт
-  команду.
+- Скрипты исполняются в движке goja в формате CommonJS (`require`, `exports`, `module`) и в строгом режиме; поддержка
+  `async`/`await` и промисов описана в [ADR-0002](0002-promises-and-the-loop.md). На каждый вызов `Run` и `Call`
+  создаётся чистая среда исполнения. Отмена `ctx` прерывает выполнение скрипта, а глубина стека вызовов ограничена.
+- Песочницы нет: скриптам доверяют так же, как репозиторию, в котором они лежат.
+- `require` загружает три вида модулей:
+  - файлы по относительным путям (`./` и `../`) внутри текущего источника — только библиотечные модули (без
+    `exports.definition`); подключать скрипт команды через `require` нельзя;
+  - модули API, зарегистрированные приложением в `Env.Modules`;
+  - модули из подмножества Node (`fs`, `buffer`), если приложение включило их в `Env.Node`.
+- **Модуль API на JavaScript** (`Module`): приложение может зарегистрировать в `Env.Modules` не только Go-значение, но и
+  модуль на JavaScript — строкой с исходным кодом (`JS(source)`) или через файловую систему с точкой входа
+  (`JSFS(fsys, entry)`). Скрипты подключают его через `require(<имя>)` наравне с Go-модулями и передают в его функции
+  обычные JS-функции и объекты напрямую, без преобразования через мост. Модуль из `JSFS` может подключать собственные
+  файлы по относительным путям внутри своего `fs.FS`; оба вида модулей имеют доступ к `Env.Modules` и `Env.Node`. Если
+  внутри такого модуля возникает ошибка, cliche указывает на первую строку стека из источника скрипта; `Place(ctx)` в
+  `Func` и `Async`, вызванных из этого модуля, также возвращает строку скрипта.
 
 ## Источники и каталог
 
@@ -162,9 +172,14 @@ type Getter func(ctx context.Context) (any, error) // свойство, кото
 func (c *Catalog) AddTo(root *cobra.Command, run func(cmd *cobra.Command, c *Command, in Input) error)
 func (c *Command) Cobra(run func(cmd *cobra.Command, in Input) error) *cobra.Command
 func Run(ctx context.Context, c *Command, in Input, env Env) (any, error)
+func Call(ctx context.Context, source Source, name, export string, env Env, args ...any) (any, error)
+
+type Module struct{ /* … */ }
+func JS(source string) Module
+func JSFS(fsys fs.FS, entry string) Module
 
 type Env struct {
-	Modules map[string]any   // require(имя)
+	Modules map[string]any   // require(имя): значения моста или Module на JavaScript
 	Node    Node             // NodeFS | NodeFetch | NodeBuffer; без них скрипт их не видит
 	Error   func(error) error
 }
@@ -172,6 +187,11 @@ type Env struct {
 
 - `Cobra` строит `Use`, `Short`, `Long` с разделом `Arguments:`, флаги pflag, проверку числа аргументов и подсказки
   cobra (`path` — имена файлов, `choices` — набор). `run` получает разобранный вызов; печатает ответ приложение.
+- `Call` загружает файл `name` из `source` и вызывает функцию `export` из `module.exports` (если `export` пустой — сам
+  `module.exports`). Аргументы `args` передаются из Go через мост, возвращённое значение так же возвращается в Go; если
+  функция вернула промис, `Call` ждёт его разрешения в цикле ([ADR-0002](0002-promises-and-the-loop.md)). Ошибки имеют
+  те же типы, что и у `Run`. Объявление `exports.definition` и cobra не используются; при наличии `exports.definition`
+  файл запускается так же, как библиотечный модуль.
 - Подмножество Node — как в ADR-0012 ytrack: `fs` (`*Sync`), `Buffer`, `fetch` только `GET`, синхронно; опция,
   которой нет, — `TypeError`.
 
